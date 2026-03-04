@@ -1,0 +1,9 @@
+transparency log
+certificate transparency
+key transparency
+software transparency
+binary transparency
+firmware transparency
+key-transparency
+revocation transparency
+dns transparency
