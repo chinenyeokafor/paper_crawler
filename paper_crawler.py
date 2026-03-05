@@ -98,8 +98,9 @@ def search_by_venue_bulk(session, venue_name, year_from, limit):
 
     return pd.DataFrame(all_rows, columns=EXPECTED_COLS)
 
-def fetch_forward_citations(session, paper_id, year_from):
+def fetch_forward_citations(session, paper, year_from):
     """Fetch papers that cite this paper."""
+    paper_id = paper.get("paper_id")
     url = f"https://api.semanticscholar.org/graph/v1/paper/{paper_id}/citations"
     rows, curr_page = [], 0
     log.debug("Fetching citations for %s", paper_id)
@@ -130,15 +131,18 @@ def fetch_forward_citations(session, paper_id, year_from):
         
         curr_page += 1000
         time.sleep(1)
-    
-    log.debug("%d citations found", len(rows))
+
+    if len(rows) == 0:
+        pass
+    else:
+        log.debug("%d citations found", len(rows))
     return pd.DataFrame(rows, columns=EXPECTED_COLS)
 
-def fetch_backward_references(session, paper_id, year_from, venue_name):
+def fetch_backward_references(session, paper, year_from):
     """Fetch papers that this paper cites (its bibliography)."""
-    url = f"https://api.semanticscholar.org/graph/v1/paper/{paper_id}/references"
+    url = f"https://api.semanticscholar.org/graph/v1/paper/{paper.get('paper_id')}/references"
     rows, curr_page = [], 0
-    log.debug("Fetching references for %s in venue %s", paper_id, venue_name)
+    log.debug("Fetching references for %s in venue %s", paper.get("paper_id"), paper.get("venue"))
 
     while True:
         params = {
@@ -146,7 +150,7 @@ def fetch_backward_references(session, paper_id, year_from, venue_name):
             "limit": 1000,
             "offset": curr_page
         }
-        r = api_get_with_retry(session, url, params, context=f"references {paper_id}")
+        r = api_get_with_retry(session, url, params, context=f"references {paper.get('paper_id')}")
         if not r:
             break
 
@@ -155,7 +159,7 @@ def fetch_backward_references(session, paper_id, year_from, venue_name):
         if data is None:
             # Publisher elided references
             info = body.get("citingPaperInfo") or body.get("citedPaperInfo") or {}
-            log.warning("References elided by publisher for %s (%s)", paper_id, info.get("title", "?"))
+            log.warning("References elided by publisher for %s (%s)", paper.get("paper_id"), info.get("title", "?"))
             break
         if not data:
             break
@@ -166,8 +170,133 @@ def fetch_backward_references(session, paper_id, year_from, venue_name):
 
         curr_page += 1000
         time.sleep(1)
+    if len(rows) == 0:
+        # fall back to OpenAlex 
+        rows = fetch_references_openalex(paper)
+        if len(rows) == 0:
+            log.debug("0 reference found for %s with doi %s", paper.get("paper_id"), paper.get("doi"))
+        else: 
+            log.debug("%d references found", len(rows))
+    return pd.DataFrame(rows, columns=EXPECTED_COLS)
 
-    log.debug("%d references found", len(rows))
+def openalex_session():
+    """Create a requests session for OpenAlex with polite pool settings."""
+    # OpenAlex session (polite pool allows 100 req/s with email)
+    oa_email = "dummy@dummy.com"
+    session_oa = requests.Session()
+    if oa_email:
+        session_oa.params = {"mailto": oa_email}
+        log.debug("OpenAlex polite pool enabled (%s)", oa_email)
+    else:
+        log.debug("OpenAlex: no email set, using standard rate limits (10 req/s). Set OPENALEX_EMAIL for 100 req/s")
+    return session_oa
+
+def _openalex_abstract(inverted_index):
+    """Convert OpenAlex inverted abstract index to plain text."""
+    if not inverted_index:
+        return ""
+    words = {}
+    for word, positions in inverted_index.items():
+        for pos in positions:
+            words[pos] = word
+    return " ".join(words[i] for i in sorted(words))
+
+def extract_paper_openalex(w):
+    """Extract paper data from an OpenAlex work object."""
+    doi = (w.get("doi") or "").replace("https://doi.org/", "")
+    loc = w.get("primary_location") or {}
+    src = loc.get("source") or {}
+    return {
+        "paper_id": w.get("id", "").split("/")[-1],
+        "title": (w.get("title") or "").replace("\n", " ").strip(),
+        "abstract": _openalex_abstract(w.get("abstract_inverted_index")),
+        "year": w.get("publication_year", 0),
+        "venue": src.get("display_name", ""),
+        "doi": doi or None,
+        "arxiv": None,
+    }
+
+def _openalex_batch_fetch(session_oa, openalex_ids):
+    """Batch-fetch OpenAlex works by their IDs (50 per request)."""
+    rows = []
+    for i in range(0, len(openalex_ids), 50):
+        batch = openalex_ids[i:i+50]
+        ids_filter = "|".join(oid.split("/")[-1] for oid in batch)
+        resp = session_oa.get(
+            "https://api.openalex.org/works",
+            params={
+                "filter": f"openalex:{ids_filter}",
+                "per_page": 200,
+                "select": "id,title,abstract_inverted_index,publication_year,primary_location,doi",
+            },
+        )
+        if resp.status_code == 200:
+            for w in resp.json().get("results", []):
+                rows.append(extract_paper_openalex(w))
+        time.sleep(0.1)
+    return rows
+
+def fetch_references_openalex(paper):
+    """Fetch backward references via OpenAlex (fallback)."""
+    session_oa = openalex_session()
+    doi = paper.get("doi")
+    title = paper.get("title")
+    work = None
+
+    # if DOI is missing or NaN, try searching by title
+    if pd.isna(doi) and str(doi).lower() == "nan":
+        r = session_oa.get(
+            "https://api.openalex.org/works",
+            params={"filter": f"title.search:{title}"},
+        )
+        if r.status_code == 200:
+            results = r.json().get("results", [])
+            work = results[0] if results else None
+    # otherwise, try fetching by DOI
+    if not work and not pd.isna(doi):
+        r = session_oa.get(f"https://api.openalex.org/works/doi:{doi}")
+        if r.status_code == 200:
+            work = r.json()
+
+    if not work:
+        return pd.DataFrame(columns=EXPECTED_COLS)
+    ref_ids = work.get("referenced_works", [])
+    return _openalex_batch_fetch(session_oa, ref_ids)
+
+def fetch_citations_openalex(paper):
+    """Fetch forward citations via OpenAlex (fallback)."""
+    doi = paper.get("doi")
+    if not doi:
+        return pd.DataFrame(columns=EXPECTED_COLS)
+    log.debug("OpenAlex fallback: citations for DOI %s", doi)
+    session_oa = openalex_session()
+    resp = session_oa.get(f"https://api.openalex.org/works/doi:{doi}")
+    if resp.status_code != 200:
+        log.debug("OpenAlex lookup failed for DOI %s (status %d)", doi, resp.status_code)
+        return pd.DataFrame(columns=EXPECTED_COLS)
+    oa_id = resp.json().get("id", "").split("/")[-1]
+    if not oa_id:
+        return pd.DataFrame(columns=EXPECTED_COLS)
+    rows, page = [], 1
+    while True:
+        resp = session_oa.get(
+            "https://api.openalex.org/works",
+            params={
+                "filter": f"cites:{oa_id}",
+                "per_page": 200,
+                "page": page,
+                "select": "id,title,abstract_inverted_index,publication_year,primary_location,doi",
+            },
+        )
+        if resp.status_code != 200:
+            break
+        results = resp.json().get("results", [])
+        if not results:
+            break
+        rows.extend([extract_paper_openalex(w) for w in results])
+        page += 1
+        time.sleep(0.1)
+    log.debug("OpenAlex: %d citations for DOI %s", len(rows), doi)
     return pd.DataFrame(rows, columns=EXPECTED_COLS)
 
 def main():
@@ -230,7 +359,7 @@ def main():
             pid = paper["paper_id"]
 
             # Forward: papers that cite this one
-            df_fwd = fetch_forward_citations(session, pid, args.year_from)
+            df_fwd = fetch_forward_citations(session, paper, args.year_from)
             if not df_fwd.empty:
                 df_fwd = filter_by_keywords(df_fwd, keywords)
                 log.debug("%d forward citations after keyword filter", len(df_fwd))
@@ -239,7 +368,7 @@ def main():
                     all_results.append(df_fwd)
 
             # Backward: papers this one cites
-            df_bwd = fetch_backward_references(session, pid, args.year_from, venue)
+            df_bwd = fetch_backward_references(session, paper, args.year_from)
             if not df_bwd.empty:
                 df_bwd = filter_by_keywords(df_bwd, keywords)
                 log.debug("%d backward references after keyword filter", len(df_bwd))
