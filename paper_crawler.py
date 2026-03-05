@@ -209,7 +209,7 @@ def extract_paper_openalex(w):
     return {
         "paper_id": w.get("id", "").split("/")[-1],
         "title": (w.get("title") or "").replace("\n", " ").strip(),
-        "abstract": _openalex_abstract(w.get("abstract_inverted_index")),
+        "abstract": _openalex_abstract(w.get("abstract_inverted_index")).replace("\n", " ").strip(),
         "year": w.get("publication_year", 0),
         "venue": src.get("display_name", ""),
         "doi": doi or None,
